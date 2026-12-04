@@ -1,0 +1,165 @@
+name: Build signed desktop installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Installers to sign
+        type: choice
+        options: [all, windows, macos]
+        default: all
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    if: github.ref == 'refs/heads/main' && inputs.platform != 'macos'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Build and verify Authenticode-signed installer
+        shell: pwsh
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          AZURE_SIGNING_PUBLISHER: ${{ vars.AZURE_SIGNING_PUBLISHER }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pfx = -not [string]::IsNullOrWhiteSpace($env:WIN_CSC_LINK) -and -not [string]::IsNullOrWhiteSpace($env:WIN_CSC_KEY_PASSWORD)
+          $azure = @($env:AZURE_TENANT_ID, $env:AZURE_CLIENT_ID, $env:AZURE_CLIENT_SECRET, $env:AZURE_SIGNING_ENDPOINT, $env:AZURE_SIGNING_ACCOUNT, $env:AZURE_SIGNING_PROFILE, $env:AZURE_SIGNING_PUBLISHER)
+          if (-not $pfx) {
+            foreach ($value in $azure) {
+              if ([string]::IsNullOrWhiteSpace($value)) { throw 'Windows signing is not configured. See docs/signing.md.' }
+            }
+          }
+          $package = Get-Content -Raw package.json | ConvertFrom-Json -AsHashtable
+          $package.build.forceCodeSigning = $true
+          if (-not $pfx) {
+            Remove-Item Env:WIN_CSC_LINK, Env:WIN_CSC_KEY_PASSWORD -ErrorAction SilentlyContinue
+            $package.build.win.azureSignOptions = @{
+              endpoint = $env:AZURE_SIGNING_ENDPOINT
+              codeSigningAccountName = $env:AZURE_SIGNING_ACCOUNT
+              certificateProfileName = $env:AZURE_SIGNING_PROFILE
+              publisherName = $env:AZURE_SIGNING_PUBLISHER
+            }
+          }
+          $package | ConvertTo-Json -Depth 20 | Set-Content -Encoding utf8 package.json
+          npm run electron:build -- --win --x64 --publish never
+          if ($LASTEXITCODE -ne 0) { throw 'Windows signing build failed.' }
+          $installers = @(Get-ChildItem release -Filter '*.exe' -File)
+          if ($installers.Count -ne 1) { throw 'Expected exactly one NSIS installer.' }
+          $app = Get-Item 'release/win-unpacked/PVC ID Card Studio.exe'
+          foreach ($file in @($installers[0], $app)) {
+            $sig = Get-AuthenticodeSignature -FilePath $file.FullName
+            if ($sig.Status -ne 'Valid' -or -not $sig.TimeStamperCertificate) {
+              throw "Signature or trusted timestamp verification failed for $($file.Name): $($sig.Status)"
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PVC-ID-Card-Studio-windows-x64-signed
+          path: release/*.exe
+          if-no-files-found: error
+
+  macos:
+    if: github.ref == 'refs/heads/main' && inputs.platform != 'windows'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            arch: x64
+          - os: macos-15
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Sign, notarize, and verify app and disk image
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          for key in CSC_LINK CSC_KEY_PASSWORD APPLE_API_KEY_BASE64 APPLE_API_KEY_ID APPLE_API_ISSUER; do
+            if [[ -z "$(printenv "$key")" ]]; then
+              echo "::error::Missing macOS signing configuration. See docs/signing.md."
+              exit 1
+            fi
+          done
+
+          umask 077
+          work="$(mktemp -d)"
+          keychain="$work/dmg-signing.keychain-db"
+          mounted=0
+          cleanup() {
+            if [[ "$mounted" == 1 ]]; then hdiutil detach "$work/mount" -quiet || true; fi
+            security delete-keychain "$keychain" >/dev/null 2>&1 || true
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+
+          export APPLE_API_KEY="$work/AuthKey.p8"
+          printf '%s' "$APPLE_API_KEY_BASE64" | /usr/bin/base64 -D > "$APPLE_API_KEY"
+          printf '%s' "$CSC_LINK" | /usr/bin/base64 -D > "$work/signer.p12"
+
+          node -e 'const fs=require("node:fs");const p=require("./package.json");p.build.forceCodeSigning=true;p.build.mac.notarize=true;fs.writeFileSync("package.json",JSON.stringify(p,null,2)+"\n")'
+          npm run electron:build -- --mac "--$TARGET_ARCH" --publish never
+          shopt -s nullglob
+          images=(release/*.dmg)
+          if [[ "${#images[@]}" -ne 1 ]]; then echo 'Expected exactly one DMG.' >&2; exit 1; fi
+          dmg="${images[0]}"
+
+          password="$(openssl rand -hex 24)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$work/signer.p12" -k "$keychain" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+          identity="$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application:/{print $2; exit}')"
+          [[ -n "$identity" ]] || { echo 'No Developer ID Application certificate found.' >&2; exit 1; }
+          codesign --force --timestamp --keychain "$keychain" --sign "$identity" "$dmg"
+          codesign --verify --strict --verbose=2 "$dmg"
+          xcrun notarytool submit "$dmg" --key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait --output-format json > "$work/notary.json"
+          node -e 'const r=require(process.argv[1]); if(r.status!=="Accepted"){console.error("DMG notarization status:",r.status,"submission:",r.id);process.exit(1)}' "$work/notary.json"
+          xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
+
+          mkdir "$work/mount"
+          hdiutil attach -readonly -nobrowse -quiet -mountpoint "$work/mount" "$dmg"
+          mounted=1
+          app="$work/mount/PVC ID Card Studio.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          xcrun stapler validate "$app"
+          hdiutil detach "$work/mount" -quiet
+          mounted=0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PVC-ID-Card-Studio-macos-${{ matrix.arch }}-signed-notarized
+          path: release/*.dmg
+          if-no-files-found: error
