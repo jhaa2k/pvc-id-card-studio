@@ -1,0 +1,73 @@
+{
+  "name": "pvc-id-card-studio",
+  "version": "1.0.0",
+  "description": "Offline, dual-sided PVC ID card designer and print studio",
+  "author": "Creative Studio",
+  "private": true,
+  "main": "dist-electron/main.js",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --strictPort --port 5173",
+    "typecheck": "tsc --noEmit && tsc -p electron/tsconfig.json --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "build:electron": "tsc -p electron/tsconfig.json",
+    "electron:dev": "npm run build:electron && concurrently -k -s first \"npm run dev\" \"wait-on http-get://127.0.0.1:5173 && electron . --studio-dev\"",
+    "electron:build": "npm run build && npm run build:electron && electron-builder",
+    "test": "npm run typecheck"
+  },
+  "devDependencies": {
+    "@types/fabric": "5.3.11",
+    "@types/jsbarcode": "3.11.4",
+    "@types/node": "^22.0.0",
+    "@types/qrcode": "^1.5.5",
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.7.0",
+    "concurrently": "^9.2.1",
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0",
+    "fabric": "5.5.2",
+    "jsbarcode": "3.12.1",
+    "jspdf": "4.2.1",
+    "qrcode": "1.5.4",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "typescript": "~5.9.3",
+    "vite": "6.4.6",
+    "wait-on": "^9.0.0",
+    "zustand": "5.0.9"
+  },
+  "build": {
+    "appId": "studio.creative.pvcidcards",
+    "productName": "PVC ID Card Studio",
+    "asar": true,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**",
+      "dist-electron/**",
+      "package.json",
+      "!**/*.map"
+    ],
+    "artifactName": "PVC-ID-Card-Studio-${version}-${arch}.${ext}",
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.graphics-design"
+    }
+  }
+}

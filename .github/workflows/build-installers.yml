@@ -1,0 +1,47 @@
+name: Build desktop installers
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installers:
+    if: github.event_name == 'workflow_dispatch' || github.event.repository.private == false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+            target: --win --x64
+            pattern: "*.exe"
+          - os: macos-15-intel
+            arch: x64
+            target: --mac --x64
+            pattern: "*.dmg"
+          - os: macos-15
+            arch: arm64
+            target: --mac --arm64
+            pattern: "*.dmg"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run electron:build -- ${{ matrix.target }} --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PVC-ID-Card-Studio-${{ matrix.os }}-${{ matrix.arch }}-unsigned
+          path: release/${{ matrix.pattern }}
+          if-no-files-found: error
